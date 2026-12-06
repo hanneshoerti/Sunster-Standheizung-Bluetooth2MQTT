@@ -27,9 +27,15 @@
  *
  * Protokoll aus den Python-Skripten uebernommen:
  *   Service FFE0 / Characteristic FFE1, Notification-basiert.
+ *
+ * Changelog:
+ *   1.0.1  FIX: Raumtemperatur bei Minusgraden (vorzeichenbehaftetes Byte),
+ *          Ausblastemperatur bleibt vorzeichenlos 0..255 Grad
+ *   1.0.0  Erste Version: BLE, MQTT (ioBroker), Web-Dashboard, Config mit
+ *          WLAN-Suche, OTA, Status-Klartext, Schalten per MQTT
  */
 
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.0.1"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -187,9 +193,9 @@ static void notify_cb(NimBLERemoteCharacteristic*, uint8_t* d, size_t len, bool)
   hs.status  = d[0x05];
   hs.level   = d[0x09];
   hs.voltage = d[0x0B] / 10.0f;
-  // Temperaturen kommen als vorzeichenbehaftetes Byte (Zweierkomplement):
-  // 255 = -1 Grad, 254 = -2 Grad usw. Ohne int8_t-Cast gaebe es bei Frost ~250 Grad.
-  hs.exhaust = (int8_t)d[0x0D];
+  // Ausblastemperatur: vorzeichenlos 0..255 Grad (im Heizbetrieb z.B. 181)
+  hs.exhaust = d[0x0D];
+  // Raumtemperatur: vorzeichenbehaftet (Zweierkomplement), 255 = -1 Grad, 254 = -2 Grad
   hs.room    = (int8_t)d[0x0F];
   last_rx_ms = millis();
   have_data  = true;
