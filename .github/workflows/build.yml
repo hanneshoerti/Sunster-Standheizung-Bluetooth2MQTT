@@ -1,0 +1,107 @@
+name: Firmware bauen
+
+# Baut die Firmware bei jedem Push und Pull Request (Kompilier-Check) und haengt
+# bei einem Release die fertigen .bin-Dateien an das Release an.
+on:
+  push:
+    branches: [main]
+    tags: ['*.*.*', 'v*.*.*']
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Bestehendes Release nachträglich bauen (Tag, z. B. 2.0.0) – leer = nur bauen'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  SKETCH: Heizung_BLE2MQTT
+  FQBN: esp32:esp32:esp32:PartitionScheme=min_spiffs
+  ESP32_CORE: '3.1.1'
+  LIBS: 'NimBLE-Arduino@2.3.0 PubSubClient@2.8'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Release-Tag bestimmen
+        id: rel
+        run: |
+          TAG=""
+          if [ -n "${{ inputs.tag }}" ]; then TAG="${{ inputs.tag }}"
+          elif [ "${{ github.event_name }}" = "release" ] || [ "${{ github.ref_type }}" = "tag" ]; then TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release-Tag: ${TAG:-(keiner, nur Kompilier-Check)}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.rel.outputs.tag || github.ref }}
+
+      - name: Firmware-Version lesen
+        id: ver
+        run: |
+          V=$(grep -oP '#define FW_VERSION "\K[^"]+' "$SKETCH/$SKETCH.ino")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "FW_VERSION: $V"
+
+      - name: Tag muss zu FW_VERSION passen
+        if: steps.rel.outputs.tag != ''
+        run: |
+          TAG="${{ steps.rel.outputs.tag }}"
+          if [ "${TAG#v}" != "${{ steps.ver.outputs.version }}" ]; then
+            echo "::error::Release-Tag '$TAG' passt nicht zu FW_VERSION '${{ steps.ver.outputs.version }}' im Sketch. Version im Sketch erhöhen oder Tag korrigieren."
+            exit 1
+          fi
+
+      - name: Arduino-Pakete aus dem Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE }}-${{ env.LIBS }}
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: ESP32-Core und Bibliotheken installieren
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@$ESP32_CORE"
+          arduino-cli lib install $LIBS
+
+      - name: Kompilieren
+        run: arduino-cli compile --fqbn "$FQBN" --warnings default --output-dir build "$SKETCH"
+
+      - name: Dateien benennen
+        run: |
+          V="${{ steps.ver.outputs.version }}"
+          mkdir dist
+          cp "build/$SKETCH.ino.bin"        "dist/${SKETCH}_v${V}_OTA.bin"
+          cp "build/$SKETCH.ino.merged.bin" "dist/${SKETCH}_v${V}_USB-komplett.bin"
+          ls -la dist
+
+      - name: Als Build-Artefakt speichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-v${{ steps.ver.outputs.version }}
+          path: dist/*
+
+      - name: An das Release anhängen
+        if: steps.rel.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          files: dist/*
+          fail_on_unmatched_files: true

@@ -47,6 +47,17 @@ Heizung  <--BLE-->  ESP32  <--WLAN-->  MQTT-Broker / ioBroker / Home Assistant
 
 Spätere Updates gehen über **Update** im Web-Interface: in der Arduino IDE *Sketch → Kompilierte Binärdatei exportieren* und die `.bin` hochladen.
 
+### Fertige Firmware (ohne Arduino IDE)
+
+Zu jedem [Release](../../releases) baut GitHub die Firmware automatisch und hängt zwei Dateien an:
+
+| Datei | Verwendung |
+|---|---|
+| `Heizung_BLE2MQTT_vX.Y.Z_OTA.bin` | Update über die Web-Oberfläche (**Update**) |
+| `Heizung_BLE2MQTT_vX.Y.Z_USB-komplett.bin` | Erstes Flashen per USB an Adresse `0x0`, z. B. mit `esptool.py write_flash 0x0 <datei>` oder dem [ESP Web Flasher](https://espressif.github.io/esptool-js/) |
+
+Der Release-Tag muss zur `FW_VERSION` im Sketch passen (`2.0.1` oder `v2.0.1`), sonst bricht der Build mit einer Fehlermeldung ab. Bei jedem Push auf `main` läuft zusätzlich ein Kompilier-Check (Ergebnis unter *Actions*).
+
 ## Erste Einrichtung
 
 1. Der ESP öffnet das WLAN **`Dieselheizung`** (ohne Passwort)
