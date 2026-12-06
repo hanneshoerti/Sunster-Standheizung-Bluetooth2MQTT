@@ -187,8 +187,10 @@ static void notify_cb(NimBLERemoteCharacteristic*, uint8_t* d, size_t len, bool)
   hs.status  = d[0x05];
   hs.level   = d[0x09];
   hs.voltage = d[0x0B] / 10.0f;
-  hs.exhaust = d[0x0D];
-  hs.room    = d[0x0F];
+  // Temperaturen kommen als vorzeichenbehaftetes Byte (Zweierkomplement):
+  // 255 = -1 Grad, 254 = -2 Grad usw. Ohne int8_t-Cast gaebe es bei Frost ~250 Grad.
+  hs.exhaust = (int8_t)d[0x0D];
+  hs.room    = (int8_t)d[0x0F];
   last_rx_ms = millis();
   have_data  = true;
   Serial.printf("[BLE] Status=%u Stufe=%u/10 U=%.1fV Ausblas=%d Raum=%d\n",
