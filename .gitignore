@@ -1,3 +1,6 @@
+# Zugangsdaten
+secrets.h
+
 # Build-Artefakte
 build/
 *.bin
