@@ -28,6 +28,13 @@
  *            0x0D Ausblastemperatur (0..255), 0x0F Raumtemperatur (int8)
  *
  * Changelog:
+ *   2.1.0  Verbrauch und Heizleistung (Schaetzung aus der Leistungsstufe):
+ *          - Heizleistung in kW und Dieselverbrauch in l/h, live im Dashboard
+ *          - Diesel und Waerme heute/gesamt (Tageswechsel um Mitternacht)
+ *          - Tankueberwachung mit Fuellstand, Restlaufzeit und Warnung
+ *          - Tanken mit Kalibrierung (Korrekturfaktor aus nachgetankter Menge)
+ *          - Neue Seite "Verbrauch" mit Tabelle je Stufe und Einstellungen
+ *          - Neue MQTT-Topics (heizleistung, verbrauch, diesel_*, waerme_*, tank_*)
  *   2.0.0  Grosser Umbau nach Vorbild MXR4000GT-Gateway:
  *          - Neues Live-Dashboard (Gauges, Kacheln, Schalter, Stufenwahl)
  *          - Heizzeiten: 8 Wochenprogramme (Tage, Startzeit, Dauer, Stufe)
@@ -46,7 +53,7 @@
  *          WLAN-Suche, OTA, Status-Klartext, Schalten per MQTT
  */
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.1.0"
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -101,6 +108,12 @@
 
 #define SLOT_N               8                  // Anzahl Heizzeiten
 
+// Verbrauchsschaetzung
+#define DIESEL_KWH_L         9.9f               // Heizwert Diesel (kWh pro Liter)
+#define DEF_FUEL_MIN         0.16f              // l/h bei Stufe 1 (Typenschild)
+#define DEF_FUEL_MAX         0.62f              // l/h bei Stufe 10 (Typenschild)
+#define DEF_EFFICIENCY       85                 // Wirkungsgrad in %
+
 struct Config {
   char ssid[64];
   char wifi_pass[64];
@@ -117,6 +130,11 @@ struct Config {
   bool     ha_discovery;    // Home-Assistant-Discovery senden
   uint16_t max_run_min;     // Laufzeit-Timer (0 = aus)
   bool     sched_enabled;   // Heizzeiten aktiv
+  float    fuel_min;        // l/h bei Stufe 1
+  float    fuel_max;        // l/h bei Stufe 10
+  uint8_t  efficiency;      // Wirkungsgrad %
+  float    tank_cap;        // Tankinhalt in l (0 = keine Tankueberwachung)
+  uint8_t  tank_warn;       // Warnung unter x %
 };
 
 struct Slot {               // eine Heizzeit
@@ -207,6 +225,17 @@ int32_t  timer_left_min  = -1;     // Restzeit Laufzeit-Timer (-1 = inaktiv)
 uint32_t stat_run_s      = 0;      // Betriebszeit gesamt (s)
 uint32_t stat_starts     = 0;      // Anzahl Starts
 bool     stats_dirty     = false;
+
+// Verbrauch / Tank (Schaetzung)
+double   fuel_total_l    = 0;      // Diesel gesamt
+double   fuel_today_l    = 0;      // Diesel heute
+double   heat_total_kwh  = 0;      // Waerme gesamt
+double   heat_today_kwh  = 0;      // Waerme heute
+int32_t  today_key       = -1;     // Jahr*1000+Tag des Jahres fuer "heute"
+float    tank_l          = -1;     // Tankinhalt (-1 = unbekannt)
+float    since_full_l    = -1;     // berechneter Verbrauch seit "voll getankt" (-1 = unbekannt)
+float    last_cal_factor = 0;      // zuletzt ermittelter Korrekturfaktor
+bool     tank_warned     = false;
 
 // Heizzeiten
 int8_t   sched_idx       = -1;     // laufende Heizzeit (-1 = keine)
@@ -373,7 +402,28 @@ void config_load() {
   if (prefs.getBytesLength("slots") == sizeof(slots)) prefs.getBytes("slots", slots, sizeof(slots));
   stat_run_s  = prefs.getULong("st_run", 0);
   stat_starts = prefs.getULong("st_cnt", 0);
+  cfg.fuel_min   = prefs.getFloat("fmin", DEF_FUEL_MIN);
+  cfg.fuel_max   = prefs.getFloat("fmax", DEF_FUEL_MAX);
+  cfg.efficiency = prefs.getUChar("eff", DEF_EFFICIENCY);
+  cfg.tank_cap   = prefs.getFloat("tcap", 0);
+  cfg.tank_warn  = prefs.getUChar("twarn", 15);
+  fuel_total_l   = prefs.getDouble("f_tot", 0);
+  fuel_today_l   = prefs.getDouble("f_day", 0);
+  heat_total_kwh = prefs.getDouble("h_tot", 0);
+  heat_today_kwh = prefs.getDouble("h_day", 0);
+  today_key      = prefs.getInt("daykey", -1);
+  tank_l         = prefs.getFloat("tank", -1);
+  since_full_l   = prefs.getFloat("sfull", -1);
+  last_cal_factor= prefs.getFloat("calf", 0);
   prefs.end();
+
+  if (!(cfg.fuel_min > 0.01f && cfg.fuel_min < 5)) cfg.fuel_min = DEF_FUEL_MIN;
+  if (!(cfg.fuel_max >= cfg.fuel_min && cfg.fuel_max < 5)) cfg.fuel_max = max(DEF_FUEL_MAX, cfg.fuel_min);
+  if (cfg.efficiency < 50 || cfg.efficiency > 100) cfg.efficiency = DEF_EFFICIENCY;
+  if (!(cfg.tank_cap >= 0 && cfg.tank_cap <= 500)) cfg.tank_cap = 0;
+  if (cfg.tank_warn > 90) cfg.tank_warn = 15;
+  if (cfg.tank_cap <= 0) tank_l = -1;
+  else if (tank_l > cfg.tank_cap) tank_l = cfg.tank_cap;
 
   if (strcmp(cfg.hostname, "Heizung_Gateway") == 0)        // alter Standard aus 1.0.0
     strlcpy(cfg.hostname, DEFAULT_HOSTNAME, sizeof(cfg.hostname));
@@ -419,8 +469,65 @@ void stats_save() {
   prefs.begin("heizung", false);
   prefs.putULong("st_run", stat_run_s);
   prefs.putULong("st_cnt", stat_starts);
+  prefs.putDouble("f_tot", fuel_total_l);
+  prefs.putDouble("f_day", fuel_today_l);
+  prefs.putDouble("h_tot", heat_total_kwh);
+  prefs.putDouble("h_day", heat_today_kwh);
+  prefs.putInt("daykey", today_key);
+  prefs.putFloat("tank", tank_l);
+  prefs.putFloat("sfull", since_full_l);
+  prefs.putFloat("calf", last_cal_factor);
   prefs.end();
   stats_dirty = false;
+}
+
+void fuel_cfg_save() {
+  prefs.begin("heizung", false);
+  prefs.putFloat("fmin", cfg.fuel_min);
+  prefs.putFloat("fmax", cfg.fuel_max);
+  prefs.putUChar("eff", cfg.efficiency);
+  prefs.putFloat("tcap", cfg.tank_cap);
+  prefs.putUChar("twarn", cfg.tank_warn);
+  prefs.end();
+}
+
+// ============================================================
+//  Verbrauch / Heizleistung (Schaetzung aus der Leistungsstufe)
+// ============================================================
+float fuel_lph(int lvl) {                       // l/h bei Stufe 1..10, linear
+  lvl = constrain(lvl, 1, 10);
+  return cfg.fuel_min + (cfg.fuel_max - cfg.fuel_min) * (lvl - 1) / 9.0f;
+}
+float heat_kw(float lph) { return lph * DIESEL_KWH_L * cfg.efficiency / 100.0f; }
+
+// aktueller Verbrauch: Heizbetrieb = eingestellte Stufe, Zuendung/Startphase = Stufe 1
+float cur_lph() {
+  if (!data_valid()) return 0;
+  HeaterState h;
+  taskENTER_CRITICAL(&hs_mux);
+  h = hs;
+  taskEXIT_CRITICAL(&hs_mux);
+  if (h.status == 3) return fuel_lph(h.level);
+  if (h.status == 1 || h.status == 2) return fuel_lph(1);
+  return 0;
+}
+
+bool  tank_enabled() { return cfg.tank_cap > 0; }
+bool  tank_known()   { return tank_enabled() && tank_l >= 0; }
+float tank_pct()     { return tank_known() ? tank_l * 100.0f / cfg.tank_cap : -1; }
+
+// Restlaufzeit in h bei aktuellem Verbrauch (aus: bei eingestellter Stufe)
+float tank_hours() {
+  if (!tank_known()) return -1;
+  float r = cur_lph();
+  if (r <= 0) {
+    HeaterState h;
+    taskENTER_CRITICAL(&hs_mux);
+    h = hs;
+    taskEXIT_CRITICAL(&hs_mux);
+    r = fuel_lph(h.level ? h.level : 5);
+  }
+  return r > 0 ? tank_l / r : -1;
 }
 
 // ============================================================
@@ -481,6 +588,55 @@ void set_ble_enabled(bool on, const char* src) {
   if (ble_enabled == on) return;
   ble_enabled = on;
   log_event("%s: BLE %s", src, on ? "verbunden" : "getrennt (Handy-App)");
+}
+
+// Tanken. added = nachgetankte Liter (0 = unbekannt), full = bis voll getankt,
+// calibrate = Korrekturfaktor auf die Verbrauchswerte anwenden. Liefert eine Meldung.
+String tank_refill(float added, bool full, bool calibrate, const char* src) {
+  if (!tank_enabled()) return "Tanküberwachung ist nicht eingerichtet";
+  String msg;
+  if (full) {
+    // Kalibrierung: nachgetankte Menge im Verhaeltnis zum berechneten Verbrauch seit dem letzten Volltanken
+    if (added > 0 && since_full_l >= 0.5f) {
+      last_cal_factor = added / since_full_l;
+      msg = "Berechnet seit dem letzten Volltanken: " + String(since_full_l, 2) + " l, nachgetankt: " +
+            String(added, 2) + " l, Faktor " + String(last_cal_factor, 2) + ". ";
+      if (calibrate) {
+        if (last_cal_factor >= 0.5f && last_cal_factor <= 2.0f) {
+          cfg.fuel_min *= last_cal_factor;
+          cfg.fuel_max *= last_cal_factor;
+          fuel_cfg_save();
+          msg += "Verbrauchswerte korrigiert.";
+          log_event("%s: Kalibrierung Faktor %.2f", src, last_cal_factor);
+        } else {
+          msg += "Faktor unplausibel (erlaubt 0,5–2,0), nicht übernommen.";
+        }
+      }
+    } else if (added > 0) {
+      msg = "Für eine Kalibrierung zuerst einmal voll tanken und mindestens 0,5 l verbrauchen. ";
+    }
+    tank_l = cfg.tank_cap;
+    since_full_l = 0;
+    msg += "Tank auf voll gesetzt.";
+    log_event("%s: Tank voll (%.1f l)", src, cfg.tank_cap);
+  } else {
+    if (added <= 0) return "Bitte die nachgetankte Menge angeben";
+    tank_l = constrain((tank_l < 0 ? 0 : tank_l) + added, 0.0f, cfg.tank_cap);
+    msg = "Tank um " + String(added, 1) + " l aufgefüllt.";
+    log_event("%s: %.1f l nachgetankt", src, added);
+  }
+  tank_warned = false;
+  stats_save();
+  return msg;
+}
+
+bool tank_set(float liters, const char* src) {
+  if (!tank_enabled() || liters < 0) return false;
+  tank_l = min(liters, cfg.tank_cap);
+  tank_warned = false;
+  stats_save();
+  log_event("%s: Tankstand %.1f l gesetzt", src, tank_l);
+  return true;
 }
 
 // ============================================================
@@ -781,8 +937,47 @@ void sched_loop() {
 // ============================================================
 //  Laufzeit, Statistik, Laufzeit-Timer (1x pro Sekunde)
 // ============================================================
+// Tageswechsel fuer "heute"-Zaehler
+void day_check() {
+  if (!time_ok()) return;
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  int32_t key = (lt.tm_year + 1900) * 1000 + lt.tm_yday;
+  if (key == today_key) return;
+  if (today_key >= 0) log_event("Neuer Tag – gestern %.2f l Diesel, %.1f kWh", fuel_today_l, heat_today_kwh);
+  today_key = key;
+  fuel_today_l = 0;
+  heat_today_kwh = 0;
+  stats_dirty = true;
+}
+
+// Verbrauch je Sekunde aufsummieren, Tank abziehen, Warnung
+void fuel_tick() {
+  float lph = cur_lph();
+  if (lph <= 0) return;
+  double l = lph / 3600.0;
+  double kwh = heat_kw(lph) / 3600.0;
+  fuel_total_l   += l;
+  fuel_today_l   += l;
+  heat_total_kwh += kwh;
+  heat_today_kwh += kwh;
+  if (since_full_l >= 0) since_full_l += l;
+  if (tank_known()) {
+    tank_l = max(0.0f, (float)(tank_l - l));
+    float p = tank_pct();
+    if (!tank_warned && p < cfg.tank_warn) {
+      tank_warned = true;
+      log_event("Tank fast leer: %.1f l (%.0f %%)", tank_l, p);
+    }
+  }
+  stats_dirty = true;
+}
+
 void run_tick() {
+  day_check();
   if (!data_valid()) return;                       // ohne Daten nichts aendern
+  fuel_tick();
   bool on = power_is_on();
   if (on && !run_on) {
     run_on = true;
@@ -840,6 +1035,17 @@ void mqtt_cb(char* topic, byte* payload, unsigned int len) {
     timer_extend(v.toInt() > 0 ? v.toInt() : 30, "MQTT");
     return;
   }
+  // Tank-Befehle (Tasten, werden nicht gespiegelt)
+  if (cmd == "tank_voll" || cmd == "getankt" || cmd == "tank_liter") {
+    if (millis() - mqtt_sub_ms < 5000) return;
+    String vv = v;
+    vv.replace(",", ".");
+    float f = vv.toFloat();
+    if (cmd == "tank_voll")       tank_refill(0, true, false, "MQTT");   // Wert egal (Taste)
+    else if (cmd == "getankt")    tank_refill(f, false, false, "MQTT");
+    else if (vv.length())         tank_set(f, "MQTT");
+    return;
+  }
 
   // Schutz: Die set-Topics zeigen auch den Istwert (damit die Datenpunkte im ioBroker
   // existieren). Das Echo davon und alte Werte direkt nach dem Verbinden duerfen nie schalten.
@@ -892,6 +1098,23 @@ void publish_ha_discovery() {
   sensor("timer_rest",        "Timer Restzeit",    "min", "",            "mdi:timer-sand");
   sensor("naechste_heizzeit", "Nächste Heizzeit",  "",    "",            "mdi:calendar-clock");
   sensor("ble_rssi",          "BLE Signal",        "dBm", "signal_strength", "");
+  sensor("heizleistung",      "Heizleistung (geschätzt)", "kW", "power", "");
+  sensor("verbrauch",         "Dieselverbrauch aktuell",  "L/h", "",     "mdi:fuel");
+  sensor("diesel_heute",      "Diesel heute",       "L",   "",            "mdi:gas-station");
+  sensor("waerme_heute",      "Wärme heute",        "kWh", "",            "mdi:fire");
+  pub("sensor", "diesel_gesamt", "\"name\":\"Diesel gesamt\",\"stat_t\":\"" + T("diesel_gesamt") +
+      "\",\"unit_of_meas\":\"L\",\"dev_cla\":\"volume\",\"stat_cla\":\"total_increasing\",\"ic\":\"mdi:gas-station\"");
+  pub("sensor", "waerme_gesamt", "\"name\":\"Wärme gesamt\",\"stat_t\":\"" + T("waerme_gesamt") +
+      "\",\"unit_of_meas\":\"kWh\",\"dev_cla\":\"energy\",\"stat_cla\":\"total_increasing\"");
+  if (tank_enabled()) {
+    sensor("tank_liter",        "Tankinhalt",      "L",   "",            "mdi:fuel");
+    sensor("tank_prozent",      "Tankfüllstand",   "%",   "",            "mdi:gauge");
+    sensor("tank_restlaufzeit", "Tank Restlaufzeit", "h", "",            "mdi:timer-sand");
+    pub("binary_sensor", "tank_warnung", "\"name\":\"Tank fast leer\",\"stat_t\":\"" + T("tank_warnung") +
+        "\",\"pl_on\":\"true\",\"pl_off\":\"false\",\"dev_cla\":\"problem\"");
+    pub("button", "tank_voll", "\"name\":\"Tank voll getankt\",\"cmd_t\":\"" + T("set/tank_voll") +
+        "\",\"pl_prs\":\"1\",\"ic\":\"mdi:gas-station\"");
+  }
   pub("binary_sensor", "ble", "\"name\":\"BLE Verbindung\",\"stat_t\":\"" + T("ble") +
       "\",\"pl_on\":\"true\",\"pl_off\":\"false\",\"dev_cla\":\"connectivity\"");
   pub("switch", "power", "\"name\":\"Heizung\",\"stat_t\":\"" + T("power") + "\",\"cmd_t\":\"" +
@@ -923,7 +1146,8 @@ bool mqtt_connect() {
   if (ok) {
     mqtt.publish(lwt.c_str(), "true", true);
     // eventuell gespeicherte (retained) Befehle am Broker loeschen, dann abonnieren
-    const char* sets[] = { "power", "level", "refresh", "laufzeit_timer", "timer_plus", "heizzeiten", "ble" };
+    const char* sets[] = { "power", "level", "refresh", "laufzeit_timer", "timer_plus", "heizzeiten", "ble",
+                           "tank_voll", "getankt", "tank_liter" };
     for (const char* c : sets) mqtt.publish((T("set/") + c).c_str(), "", true);
     mqtt.subscribe(T("set/#").c_str());
     mqtt_sub_ms = millis();
@@ -964,6 +1188,21 @@ void publish_all() {
   mqtt.publish(T("heizzeiten").c_str(), cfg.sched_enabled ? "true" : "false", true);
   mqtt.publish(T("naechste_heizzeit").c_str(), sched_text().c_str(), true);
   mqtt.publish(T("ble_aktiv").c_str(), ble_enabled ? "true" : "false", true);
+
+  // Verbrauch / Heizleistung (Schaetzung)
+  float lph = cur_lph();
+  snprintf(b, sizeof(b), "%.2f", heat_kw(lph));   mqtt.publish(T("heizleistung").c_str(), b, true);
+  snprintf(b, sizeof(b), "%.3f", lph);            mqtt.publish(T("verbrauch").c_str(), b, true);
+  snprintf(b, sizeof(b), "%.2f", fuel_today_l);   mqtt.publish(T("diesel_heute").c_str(), b, true);
+  snprintf(b, sizeof(b), "%.2f", fuel_total_l);   mqtt.publish(T("diesel_gesamt").c_str(), b, true);
+  snprintf(b, sizeof(b), "%.2f", heat_today_kwh); mqtt.publish(T("waerme_heute").c_str(), b, true);
+  snprintf(b, sizeof(b), "%.1f", heat_total_kwh); mqtt.publish(T("waerme_gesamt").c_str(), b, true);
+  if (tank_known()) {
+    snprintf(b, sizeof(b), "%.1f", tank_l);       mqtt.publish(T("tank_liter").c_str(), b, true);
+    snprintf(b, sizeof(b), "%.0f", tank_pct());   mqtt.publish(T("tank_prozent").c_str(), b, true);
+    snprintf(b, sizeof(b), "%.1f", tank_hours()); mqtt.publish(T("tank_restlaufzeit").c_str(), b, true);
+    mqtt.publish(T("tank_warnung").c_str(), tank_pct() < cfg.tank_warn ? "true" : "false", true);
+  }
   if (ble_connected) {
     snprintf(b, sizeof(b), "%d", ble_rssi);
     mqtt.publish(T("ble_rssi").c_str(), b);
@@ -1176,7 +1415,7 @@ String WH(const char* title) {
     ".seg button{padding:12px 0}}"
     "</style></head><body>"
     "<nav><b>" + html_esc(cfg.hostname) + "</b>"
-    "<a href='/'>Status</a><a href='/timer'>Heizzeiten</a><a href='/config'>Config</a>"
+    "<a href='/'>Status</a><a href='/timer'>Heizzeiten</a><a href='/fuel'>Verbrauch</a><a href='/config'>Config</a>"
     "<a href='/update'>Update</a><a href='/dp'>Diagnose</a></nav>"
     "<div class='w'><h1>" + title + "</h1>";
 }
@@ -1190,6 +1429,7 @@ static const char DASH_HTML[] PROGMEM = R"HTML(
   <span id='st' class='pill'>---</span>
   <span id='bl' class='pill sm'>BLE ---</span>
   <span id='mqp' class='pill sm'>MQTT ---</span>
+  <span id='tkp' class='pill sm off' style='display:none'>Tank fast leer</span>
   <span class='live'><i id='dot'></i><span id='age'>verbinde...</span></span>
 </div>
 <div id='dash' class='gauges'>
@@ -1219,6 +1459,9 @@ static const char DASH_HTML[] PROGMEM = R"HTML(
     </svg><div class='sub' id='gls'>&nbsp;</div></div>
 </div>
 <div class='tiles'>
+  <div class='tile'><div class='l'>Heizleistung</div><div class='v' id='kw'>--</div><div class='s' id='kws'></div></div>
+  <div class='tile'><div class='l'>Diesel heute</div><div class='v' id='ft'>--</div><div class='s' id='fts'></div></div>
+  <div class='tile'><div class='l'>Tank</div><div class='v' id='tk'>--</div><div class='s' id='tks'></div></div>
   <div class='tile'><div class='l'>Spannung</div><div class='v' id='v'>--</div><div class='s' id='vs'></div></div>
   <div class='tile'><div class='l'>Laufzeit aktuell</div><div class='v' id='rm'>--</div><div class='s' id='rms'></div></div>
   <div class='tile'><div class='l'>Betriebsstunden</div><div class='v' id='bh'>--</div><div class='s' id='bhs'></div></div>
@@ -1285,8 +1528,17 @@ function upd(d){last=Date.now();const ok=d.ok;$('dash').style.opacity=ok?1:.45;
  if(ok){arc('gr',(d.rt+20)/60,cR(d.rt));$('grt').textContent=d.rt;
   $('grs').textContent=d.rt<5?'Frostig':d.rt<18?'Kühl':d.rt<=26?'Angenehm':'Warm';
   arc('ge',d.ex/250,cE(d.ex));$('get').textContent=d.ex;$('ges').textContent=d.on?'Heizt':d.ex>60?'Kühlt ab':'Kalt';
-  arc('gl',d.lv/10,'#0f9');$('glt').textContent=d.lv;$('gls').textContent=d.on?'Aktuelle Stufe':'Eingestellte Stufe';}
+  arc('gl',d.lv/10,'#0f9');$('glt').textContent=d.lv;$('gls').textContent=(d.on?'Aktuelle Stufe':'Eingestellte Stufe')+' · ca. '+d.kwl.toFixed(1)+' kW';}
  else{['gr','ge','gl'].forEach(i=>arc(i,0,'#0f9'));['grt','get','glt'].forEach(i=>$(i).textContent='--');['grs','ges','gls'].forEach(i=>$(i).innerHTML='&nbsp;');}
+ $('kw').textContent=d.kw>0?'ca. '+d.kw.toFixed(1)+' kW':'--';$('kw').className='v '+(d.kw>0?'c-g':'');
+ $('kws').textContent=d.kw>0?'Diesel ca. '+d.lph.toFixed(2)+' l/h':'Heizung aus';
+ $('ft').textContent=d.ft.toFixed(2)+' l';$('fts').textContent='Wärme '+d.et.toFixed(1)+' kWh · gesamt '+d.fT.toFixed(1)+' l';
+ const tk=$('tk');
+ if(!d.tkc){tk.textContent='--';tk.className='v';$('tks').innerHTML="<a class='lnk' style='margin:0' href='/fuel'>Tank einrichten</a>";}
+ else if(d.tk==null){tk.textContent='unbekannt';tk.className='v';$('tks').innerHTML="<a class='lnk' style='margin:0' href='/fuel'>Tankstand eintragen</a>";}
+ else{tk.textContent=d.tk.toFixed(1)+' l · '+d.tkp+' %';tk.className='v '+(d.tkw?'c-r':d.tkp<35?'c-o':'c-g');
+  $('tks').textContent=d.trh!=null?'reicht noch ca. '+fm(Math.round(d.trh*60))+(d.on?'':' (bei Stufe '+d.lv+')'):'';}
+ $('tkp').style.display=d.tkw?'':'none';
  const v=$('v');v.textContent=ok?d.v.toFixed(1)+' V':'--';v.className='v '+(!ok?'':d.v<11?'c-r':d.v<11.8?'c-o':'c-g');
  $('vs').textContent=!ok?'':d.v<11?'Batterie sehr schwach':d.v<11.8?'Spannung knapp':'OK';
  $('rm').textContent=d.on?fm(d.rm):'--';$('rms').textContent=d.on?'seit dem Start':'Heizung aus';
@@ -1380,6 +1632,17 @@ void handle_api() {
   j += ",\"rr\":\"" + String(reset_reason_txt()) + "\"";
   j += ",\"hp\":" + String(ESP.getFreeHeap() / 1024);
   j += ",\"up\":" + String(millis() / 1000);
+  float lph = cur_lph();
+  j += ",\"kw\":" + String(heat_kw(lph), 2);
+  j += ",\"lph\":" + String(lph, 3);
+  j += ",\"kwl\":" + String(heat_kw(fuel_lph(h.level ? h.level : 1)), 2);   // kW der eingestellten Stufe
+  j += ",\"ft\":" + String(fuel_today_l, 2) + ",\"fT\":" + String(fuel_total_l, 1);
+  j += ",\"et\":" + String(heat_today_kwh, 1) + ",\"eT\":" + String(heat_total_kwh, 0);
+  j += ",\"tkc\":" + String(cfg.tank_cap, 1);
+  j += ",\"tk\":" + (tank_known() ? String(tank_l, 1) : String("null"));
+  j += ",\"tkp\":" + (tank_known() ? String(tank_pct(), 0) : String("null"));
+  j += ",\"trh\":" + (tank_known() ? String(tank_hours(), 1) : String("null"));
+  j += ",\"tkw\":" + String(tank_known() && tank_pct() < cfg.tank_warn ? "true" : "false");
   j += ",\"fw\":\"" FW_VERSION "\"";
   j += "}";
   web_server.send(200, "application/json", j);
@@ -1503,6 +1766,123 @@ void handle_timer_post() {
   slots_save();
   log_event("Web: Heizzeiten gespeichert (%s)", on ? "aktiv" : "inaktiv");
   web_server.sendHeader("Location", "/timer?ok=1");
+  web_server.send(303);
+}
+
+// ============================================================
+//  Verbrauch / Tank
+// ============================================================
+String fuel_msg;   // Meldung nach einer Aktion (wird einmal angezeigt)
+
+String fmt_h(float h) {
+  if (h < 0) return "–";
+  int m = (int)(h * 60 + 0.5f);
+  return m >= 60 ? String(m / 60) + " h " + String(m % 60) + " min" : String(m) + " min";
+}
+
+void handle_fuel_get() {
+  String p = WH("Verbrauch");
+  if (fuel_msg.length()) {
+    p += "<div class='card' style='border-left:4px solid #0f9'>" + html_esc(fuel_msg.c_str()) + "</div>";
+    fuel_msg = "";
+  }
+  float lph = cur_lph();
+  p += "<div class='card'><h2>Aktuell</h2><table>"
+       "<tr><td>Heizleistung</td><td>" + (lph > 0 ? "ca. " + String(heat_kw(lph), 1) + " kW" : String("– (aus)")) + "</td></tr>"
+       "<tr><td>Dieselverbrauch</td><td>" + (lph > 0 ? "ca. " + String(lph, 2) + " l/h" : String("–")) + "</td></tr>"
+       "<tr><td>Diesel heute / gesamt</td><td>" + String(fuel_today_l, 2) + " l / " + String(fuel_total_l, 1) + " l</td></tr>"
+       "<tr><td>Wärme heute / gesamt</td><td>" + String(heat_today_kwh, 1) + " kWh / " + String(heat_total_kwh, 0) + " kWh</td></tr>";
+  if (tank_enabled()) {
+    p += "<tr><td>Tank</td><td>" + (tank_known() ? String(tank_l, 1) + " von " + String(cfg.tank_cap, 1) + " l (" +
+         String(tank_pct(), 0) + " %), reicht noch ca. " + fmt_h(tank_hours()) : String("unbekannt – bitte unten eintragen")) + "</td></tr>"
+         "<tr><td>Berechnet seit Volltanken</td><td>" + (since_full_l >= 0 ? String(since_full_l, 2) + " l" : String("– (noch nie voll getankt)")) + "</td></tr>";
+  }
+  if (last_cal_factor > 0)
+    p += "<tr><td>Letzter Korrekturfaktor</td><td>" + String(last_cal_factor, 2) + "</td></tr>";
+  p += "</table><p class='sub'>Die Werte sind eine <b>Schätzung</b> aus der Leistungsstufe (linear zwischen dem Verbrauch "
+       "bei Stufe 1 und 10, Heizwert Diesel 9,9 kWh/l × Wirkungsgrad). Zündung und Startphase zählen wie Stufe 1. "
+       "Mit der Kalibrierung beim Tanken wird die Schätzung genauer.</p></div>";
+
+  if (tank_enabled()) {
+    p += "<div class='card'><h2>Tanken</h2>"
+         "<form method='POST' action='/fuel'><input type='hidden' name='a' value='refill'>"
+         "<div class='row'><label>Nachgetankt (l)</label><input name='add' type='number' min='0' step='0.01' placeholder='z. B. 4.35'></div>"
+         "<div class='row'><label>Bis voll getankt</label><input type='checkbox' name='full' checked></div>"
+         "<div class='row'><label>Verbrauch kalibrieren</label><input type='checkbox' name='cal'></div>"
+         "<p class='sub'>Kalibrierung: Einmal voll tanken (Häkchen „bis voll“), Heizung laufen lassen, beim nächsten Volltanken "
+         "die nachgetankte Menge eintragen und „kalibrieren“ anhaken. Die Verbrauchswerte werden dann mit dem Verhältnis "
+         "echt/berechnet korrigiert (mind. 0,5 l Verbrauch, Faktor 0,5–2,0).</p>"
+         "<input type='submit' value='Tanken übernehmen'></form>"
+         "<form method='POST' action='/fuel' style='margin-top:16px'><input type='hidden' name='a' value='set'>"
+         "<div class='row'><label>Tankstand jetzt (l)</label><input name='lit' type='number' min='0' max='" + String(cfg.tank_cap, 1) +
+         "' step='0.1' value='" + (tank_known() ? String(tank_l, 1) : String("")) + "'></div>"
+         "<button>Tankstand setzen</button></form></div>";
+  }
+
+  p += "<div class='card'><h2>Einstellungen</h2><form method='POST' action='/fuel'><input type='hidden' name='a' value='cfg'>"
+       "<div class='row'><label>Verbrauch Stufe 1 (l/h)</label><input name='fmin' type='number' min='0.02' max='3' step='0.001' value='" + String(cfg.fuel_min, 3) + "'></div>"
+       "<div class='row'><label>Verbrauch Stufe 10 (l/h)</label><input name='fmax' type='number' min='0.02' max='3' step='0.001' value='" + String(cfg.fuel_max, 3) + "'></div>"
+       "<div class='row'><label>Wirkungsgrad (%)</label><input name='eff' type='number' min='50' max='100' value='" + String(cfg.efficiency) + "'></div>"
+       "<div class='row'><label>Tankinhalt (l, 0 = aus)</label><input name='tcap' type='number' min='0' max='500' step='0.5' value='" + String(cfg.tank_cap, 1) + "'></div>"
+       "<div class='row'><label>Warnung unter (%)</label><input name='twarn' type='number' min='0' max='90' value='" + String(cfg.tank_warn) + "'></div>"
+       "<p class='sub'>Den Verbrauch findest du auf dem Typenschild oder in der Anleitung (z. B. 0,16–0,62 l/h). "
+       "Standard: 0,16 / 0,62 l/h, 85 %.</p>"
+       "<input type='submit' value='Speichern'></form></div>";
+
+  p += "<div class='card'><h2>Schätzung je Stufe</h2><table><tr><th>Stufe</th><th>Diesel</th><th>Heizleistung</th>" +
+       String(tank_enabled() ? "<th>Voller Tank reicht</th>" : "") + "</tr>";
+  for (int l = 1; l <= 10; l++) {
+    float r = fuel_lph(l);
+    p += "<tr><td>" + String(l) + "</td><td>" + String(r, 2) + " l/h</td><td>" + String(heat_kw(r), 1) + " kW</td>" +
+         (tank_enabled() ? "<td>" + fmt_h(cfg.tank_cap / r) + "</td>" : String("")) + "</tr>";
+  }
+  p += "</table></div>"
+       "<div class='card'><h2>Zähler zurücksetzen</h2>"
+       "<form method='POST' action='/fuel' onsubmit=\"return confirm('Diesel- und Wärmezähler auf 0 setzen?')\">"
+       "<input type='hidden' name='a' value='reset'><button class='red'>Diesel/Wärme zurücksetzen</button></form></div>";
+  p += WF();
+  web_server.send(200, "text/html", p);
+}
+
+float arg_float(const char* n) {
+  String s = web_server.arg(n);
+  s.replace(",", ".");
+  s.trim();
+  return s.length() ? s.toFloat() : -1;
+}
+
+void handle_fuel_post() {
+  String a = web_server.arg("a");
+  if (a == "refill") {
+    float add = arg_float("add");
+    fuel_msg = tank_refill(add > 0 ? add : 0, web_server.hasArg("full"), web_server.hasArg("cal"), "Web");
+  } else if (a == "set") {
+    float l = arg_float("lit");
+    fuel_msg = tank_set(l, "Web") ? "Tankstand gesetzt." : "Ungültiger Tankstand.";
+  } else if (a == "cfg") {
+    float fmin = arg_float("fmin"), fmax = arg_float("fmax"), cap = arg_float("tcap");
+    int eff = web_server.arg("eff").toInt(), warn = web_server.arg("twarn").toInt();
+    if (fmin > 0.01f && fmax >= fmin && fmax < 5 && eff >= 50 && eff <= 100 && cap >= 0 && cap <= 500 && warn >= 0 && warn <= 90) {
+      bool cap_changed = fabsf(cap - cfg.tank_cap) > 0.01f;
+      cfg.fuel_min = fmin; cfg.fuel_max = fmax; cfg.efficiency = eff; cfg.tank_warn = warn;
+      cfg.tank_cap = cap;
+      if (cap <= 0) { tank_l = -1; since_full_l = -1; }
+      else if (cap_changed) { tank_l = -1; since_full_l = -1; }   // neuer Tank: Stand unbekannt
+      fuel_cfg_save();
+      stats_save();
+      ha_done = false;                 // HA-Discovery mit/ohne Tank neu senden
+      fuel_msg = "Einstellungen gespeichert." + String(cap > 0 && cap_changed ? " Bitte jetzt den Tankstand eintragen." : "");
+      log_event("Web: Verbrauchseinstellungen gespeichert");
+    } else {
+      fuel_msg = "Ungültige Werte – nichts gespeichert (Stufe 10 muss ≥ Stufe 1 sein).";
+    }
+  } else if (a == "reset") {
+    fuel_total_l = fuel_today_l = heat_total_kwh = heat_today_kwh = 0;
+    stats_save();
+    fuel_msg = "Diesel- und Wärmezähler zurückgesetzt.";
+    log_event("Web: Diesel-/Wärmezähler zurückgesetzt");
+  }
+  web_server.sendHeader("Location", "/fuel");
   web_server.send(303);
 }
 
@@ -1757,6 +2137,8 @@ void setup() {
   web_server.on("/cmd",         HTTP_POST, handle_cmd);
   web_server.on("/timer",       HTTP_GET,  handle_timer_get);
   web_server.on("/timer",       HTTP_POST, handle_timer_post);
+  web_server.on("/fuel",        HTTP_GET,  handle_fuel_get);
+  web_server.on("/fuel",        HTTP_POST, handle_fuel_post);
   web_server.on("/config",      HTTP_GET,  handle_config_get);
   web_server.on("/config",      HTTP_POST, handle_config_post);
   web_server.on("/stats_reset", HTTP_POST, handle_stats_reset);
@@ -1862,13 +2244,18 @@ void loop() {
   static uint32_t lp_rm = 0, lp_tmax = 0;
   static int32_t  lp_tl = -2;
   static String   lp_nx;
+  static int32_t  lp_fuel = -1, lp_tank = -1, lp_kw = -1;
   static uint32_t last_pub_ms = 0, heartbeat_ms = 0;
   HeaterState h;
   hs_snapshot(h);
   bool valid = data_valid();
   uint32_t rm = run_on ? run_secs / 60 : 0;
   String nx = sched_text();
-  bool changed = valid != lp_valid || (bool)ble_connected != lp_ble || run_on != lp_on ||
+  int32_t q_fuel = (int32_t)(fuel_today_l * 100);           // 0,01 l
+  int32_t q_tank = tank_known() ? (int32_t)(tank_l * 10) : -1; // 0,1 l
+  int32_t q_kw   = (int32_t)(heat_kw(cur_lph()) * 10);       // 0,1 kW
+  bool changed = q_fuel != lp_fuel || q_tank != lp_tank || q_kw != lp_kw ||
+                 valid != lp_valid || (bool)ble_connected != lp_ble || run_on != lp_on ||
                  cfg.sched_enabled != lp_ht || (bool)ble_enabled != lp_blen || rm != lp_rm ||
                  cfg.max_run_min != lp_tmax || timer_left_min != lp_tl || nx != lp_nx;
   if (!changed && valid) {
@@ -1880,6 +2267,7 @@ void loop() {
     publish_all();
     lp = h; lp_valid = valid; lp_ble = ble_connected; lp_on = run_on; lp_ht = cfg.sched_enabled;
     lp_blen = ble_enabled; lp_rm = rm; lp_tmax = cfg.max_run_min; lp_tl = timer_left_min; lp_nx = nx;
+    lp_fuel = q_fuel; lp_tank = q_tank; lp_kw = q_kw;
     last_pub_ms = millis();
     if (heartbeat) heartbeat_ms = millis();
   }

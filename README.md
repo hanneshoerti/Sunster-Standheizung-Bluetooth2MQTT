@@ -21,6 +21,8 @@ Heizung  <--BLE-->  ESP32  <--WLAN-->  MQTT-Broker / ioBroker / Home Assistant
 - **Heizzeiten:** 8 Wochenprogramme mit Wochentagen, Startzeit, Dauer und optionaler Leistungsstufe. Global ein-/ausschaltbar (Web und MQTT)
 - **Laufzeit-Timer:** schaltet die Heizung nach einer einstellbaren Höchstlaufzeit ab (Aus, 30 min … 8 h), mit „+30 min“-Verlängerung
 - **Statistik:** Laufzeit des aktuellen Laufs, Betriebsstunden und Anzahl Starts (im Flash gespeichert)
+- **Verbrauch und Heizleistung** (geschätzt): kW und l/h live, Diesel und Wärme heute/gesamt
+- **Tanküberwachung:** Füllstand, Restlaufzeit, Warnung bei niedrigem Stand, Kalibrierung beim Tanken
 - **OTA-Update** mit Fortschrittsbalken und automatischem Neuladen nach dem Neustart
 - **Diagnose-Seite:** Rohdaten der letzten Antwort Byte für Byte plus Ereignisprotokoll (wer hat wann was geschaltet)
 - **MQTT** mit ioBroker-tauglichen Topics, optional **Home-Assistant-Discovery**
@@ -77,6 +79,19 @@ Unter **Heizzeiten** gibt es 8 Programme. Jedes hat Wochentage (Schnellwahl Mo�
 - Der Laufzeit-Timer gilt zusätzlich.
 - Die Uhrzeit kommt per NTP (Zeitzone Europa/Wien). Im Setup-WLAN gibt es keine Uhrzeit und daher keine Heizzeiten.
 
+## Verbrauch, Heizleistung und Tank
+
+Die Heizung meldet weder Verbrauch noch Leistung. Beides wird aus der **Leistungsstufe geschätzt**:
+
+- Verbrauch: linear zwischen dem Wert bei Stufe 1 und Stufe 10 (Standard 0,16 / 0,62 l/h, vom Typenschild übernehmen). Zündung und Startphase zählen wie Stufe 1, Nachlauf wie aus.
+- Heizleistung = Verbrauch × 9,9 kWh/l (Heizwert Diesel) × Wirkungsgrad (Standard 85 %).
+
+Mit den Standardwerten ergibt Stufe 10 etwa 5,2 kW. Viele „8-kW“-Heizungen liefern real eher um die 5 kW.
+
+Unter **Verbrauch** stellst du die Werte ein, siehst eine Tabelle je Stufe und richtest optional die **Tanküberwachung** ein (Tankinhalt in Litern, Warnschwelle in %). Der Tankstand wird mit dem geschätzten Verbrauch heruntergezählt, dazu kommt die Restlaufzeit bei aktueller Stufe.
+
+**Kalibrieren:** Einmal voll tanken („bis voll getankt“), Heizung normal nutzen, beim nächsten Volltanken die nachgetankte Menge eintragen und „Verbrauch kalibrieren“ anhaken. Die Verbrauchswerte werden mit dem Verhältnis echt/berechnet korrigiert (mindestens 0,5 l Verbrauch, Faktor 0,5–2,0).
+
 ## MQTT
 
 Topic-Präfix: Standard `Dieselheizung` (in der Konfiguration änderbar).
@@ -100,6 +115,13 @@ Topic-Präfix: Standard `Dieselheizung` (in der Konfiguration änderbar).
 | `Dieselheizung/laufzeit_timer_text` | dasselbe als Text (`Aus`, `30 min`, `1 h` …) |
 | `Dieselheizung/heizzeiten` | Heizzeiten aktiv (`true`/`false`) |
 | `Dieselheizung/naechste_heizzeit` | z. B. `Morgen 06:00 · 60 min · Stufe 7` |
+| `Dieselheizung/heizleistung` | geschätzte Heizleistung in kW (0 = aus) |
+| `Dieselheizung/verbrauch` | geschätzter Dieselverbrauch in l/h |
+| `Dieselheizung/diesel_heute`, `diesel_gesamt` | Diesel in l (heute ab Mitternacht) |
+| `Dieselheizung/waerme_heute`, `waerme_gesamt` | Wärme in kWh |
+| `Dieselheizung/tank_liter`, `tank_prozent` | Tankinhalt (nur mit Tanküberwachung) |
+| `Dieselheizung/tank_restlaufzeit` | Restlaufzeit in h bei aktueller Stufe |
+| `Dieselheizung/tank_warnung` | `true` unter der Warnschwelle |
 | `Dieselheizung/ble` | BLE-Verbindung zur Heizung (`true`/`false`) |
 | `Dieselheizung/ble_aktiv` | BLE eingeschaltet (`false` = für Handy-App getrennt) |
 | `Dieselheizung/ble_rssi` | BLE-Signalstärke in dBm |
@@ -117,6 +139,9 @@ Topic-Präfix: Standard `Dieselheizung` (in der Konfiguration änderbar).
 | `Dieselheizung/set/timer_plus` | Minuten, um die der aktuelle Lauf verlängert wird (Standard 30) |
 | `Dieselheizung/set/heizzeiten` | `true`/`false` |
 | `Dieselheizung/set/ble` | `true`/`false` (BLE für die Handy-App trennen) |
+| `Dieselheizung/set/tank_voll` | beliebiger Wert: Tank auf voll setzen |
+| `Dieselheizung/set/getankt` | nachgetankte Liter (z. B. `4.5`) |
+| `Dieselheizung/set/tank_liter` | Tankstand in Litern setzen |
 
 Die `set/`-Topics zeigen zugleich den Istwert. So existieren die Datenpunkte im ioBroker-MQTT-Adapter von Anfang an und sind beschreibbar.
 
@@ -140,6 +165,7 @@ Die `set/`-Topics zeigen zugleich den Istwert. So existieren die Datenpunkte im 
 |---|---|
 | `/` | Live-Dashboard mit Steuerung und Systeminfo |
 | `/timer` | Heizzeiten |
+| `/fuel` | Verbrauch, Tank, Kalibrierung, Tabelle je Stufe |
 | `/config` | WLAN (mit Suche), MQTT, Heizungs-MAC, Laufzeit-Timer, Statistik zurücksetzen |
 | `/update` | OTA-Firmware-Update mit Fortschrittsbalken |
 | `/dp` | Diagnose: Rohdaten der letzten Antwort + Ereignisprotokoll |
