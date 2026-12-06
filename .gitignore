@@ -1,0 +1,11 @@
+# Build-Artefakte
+build/
+*.bin
+*.elf
+*.map
+
+# IDE / System
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
